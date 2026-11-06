@@ -456,7 +456,7 @@ const FoliateViewer: React.FC<{
       if (bookDoc.rendition?.layout === 'pre-paginated' && bookDoc.sections) {
         bookDoc.rendition.spread = viewSettings.spreadMode;
         const coverSide = bookDoc.dir === 'rtl' ? 'right' : 'left';
-        bookDoc.sections[0]!.pageSpread = viewSettings.keepCoverSpread ? '' : coverSide;
+        bookDoc.sections[0]!.pageSpread = viewSettings.keepCoverSpread ? 'center' : coverSide;
       }
 
       await view.open(bookDoc);
