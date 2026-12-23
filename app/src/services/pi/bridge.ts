@@ -5,13 +5,71 @@ import type { ClosableFile } from '@/utils/file';
 import { resolveBookFile } from '@/services/bookService';
 
 export interface PiConnection { mode: 'local' | 'ssh'; host: string }
-function sshRequest<T>(connection: PiConnection, request: object, operationId = crypto.randomUUID(), onEvent?: Channel<PiSubscriptionEvent>): Promise<T> {
-  return invoke<T>('pi_ssh', { sshHost: connection.host, operationId, request, onEvent: onEvent ?? new Channel<PiSubscriptionEvent>() });
+
+export const PI_THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+export type PiThinkingLevel = (typeof PI_THINKING_LEVELS)[number];
+export const DEFAULT_PI_MODEL = 'gpt-6.3-astra';
+export const DEFAULT_PI_THINKING: PiThinkingLevel = 'high';
+
+export interface PiModel {
+  provider: string;
+  id: string;
+  thinking: boolean;
+}
+
+export interface EnsurePiSessionOptions {
+  folder: string;
+  reuseOnly?: boolean;
+  provider?: string;
+  model?: string;
+  thinking?: PiThinkingLevel;
+}
+
+export function formatPiModelKey(model: Pick<PiModel, 'provider' | 'id'>): string {
+  return `${model.provider}/${model.id}`;
+}
+
+export function resolveSelectedPiModel(models: PiModel[], selectedModel: string): PiModel | undefined {
+  const trimmed = selectedModel.trim();
+  if (!trimmed) return undefined;
+  const lower = trimmed.toLowerCase();
+  const exactKey = models.find((model) => formatPiModelKey(model) === trimmed)
+    ?? models.find((model) => formatPiModelKey(model).toLowerCase() === lower);
+  if (exactKey) return exactKey;
+  // Values containing "/" are persisted provider/model pairs; never match another
+  // provider whose model ID happens to contain the same string.
+  if (trimmed.includes('/')) return undefined;
+  return models.find((model) => model.id === trimmed)
+    ?? models.find((model) => model.id.toLowerCase() === lower);
+}
+
+export function piFolderRequest(
+  folder: string,
+  model: PiModel | undefined,
+  thinking: PiThinkingLevel,
+): EnsurePiSessionOptions {
+  if (!model) return { folder, reuseOnly: true };
+  return {
+    folder,
+    provider: model.provider,
+    model: model.id,
+    ...(model.thinking && { thinking }),
+  };
+}
+
+function hostRequest<T>(
+  connection: PiConnection | undefined,
+  request: object,
+  operationId: string = crypto.randomUUID(),
+  onEvent = new Channel<PiSubscriptionEvent>(),
+): Promise<T> {
+  const sshHost = connection?.mode === 'ssh' ? connection.host : null;
+  return invoke<T>('pi_host', { sshHost, operationId, request, onEvent });
 }
 
 export async function preparePiDocument(path: string | undefined, connection: PiConnection, operationId: string): Promise<string | undefined> {
   if (!path || connection.mode === 'local') return path;
-  const result = await sshRequest<{ path: string }>(connection, { op: 'receive', path }, operationId);
+  const result = await hostRequest<{ path: string }>(connection, { op: 'receive', path }, operationId);
   return result.path;
 }
 
@@ -75,13 +133,47 @@ export function buildPiPrompt(question: string, context: ReadingContext): string
   return parts.join('\n\n');
 }
 
+export function listPiModels(connection: PiConnection, signal: AbortSignal): Promise<PiModel[]> {
+  return new Promise((resolve, reject) => {
+    signal.throwIfAborted();
+    const operationId = crypto.randomUUID();
+    const cancel = () => {
+      cleanup();
+      reject(signal.aborted ? signal.reason : new Error('Model discovery timed out. Click Refresh to retry.'));
+      void unsubscribePiMessages(operationId).catch((error) => {
+        console.error('Failed to cancel Pi model discovery', error);
+      });
+    };
+    const timer = setTimeout(cancel, 10_000);
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', cancel);
+    };
+    signal.addEventListener('abort', cancel);
+    hostRequest<PiModel[]>(connection, { op: 'models' }, operationId).finally(cleanup).then(resolve, reject);
+  });
+}
+
+export function ensurePiSession(
+  options: EnsurePiSessionOptions,
+  connection?: PiConnection,
+  operationId: string = crypto.randomUUID(),
+): Promise<PiSession> {
+  const { folder, provider, model, thinking } = options;
+  const request: EnsurePiSessionOptions = { folder };
+  if (options.reuseOnly) request.reuseOnly = true;
+  if (provider?.trim()) request.provider = provider.trim();
+  if (model?.trim()) request.model = model.trim();
+  if (thinking?.trim()) request.thinking = thinking;
+  return hostRequest(connection, { op: 'ensure', ...request }, operationId);
+}
+
 export function listPiSessions(connection?: PiConnection): Promise<PiSession[]> {
-  if (connection?.mode === 'ssh') return sshRequest(connection, { op: 'discover' });
-  return invoke<PiSession[]>('list_pi_sessions');
+  return hostRequest(connection, { op: 'discover' });
 }
 
 export function sendPiPrompt(socketPath: string, message: string, connection?: PiConnection): Promise<void> {
-  if (connection?.mode === 'ssh') return sshRequest(connection, { op: 'relay', socketPath, request: { type: 'prompt', message } });
+  if (connection?.mode === 'ssh') return hostRequest(connection, { op: 'relay', socketPath, request: { type: 'prompt', message } });
   return invoke<void>('send_pi_prompt', { socketPath, message });
 }
 
@@ -93,7 +185,7 @@ export function subscribePiMessages(
 ): Promise<void> {
   const channel = new Channel<PiSubscriptionEvent>();
   channel.onmessage = onEvent;
-  if (connection?.mode === 'ssh') return sshRequest(connection, { op: 'relay', socketPath, request: { type: 'subscribe' } }, subscriptionId, channel);
+  if (connection?.mode === 'ssh') return hostRequest(connection, { op: 'relay', socketPath, request: { type: 'subscribe' } }, subscriptionId, channel);
   return invoke<void>('subscribe_pi_messages', { subscriptionId, socketPath, onEvent: channel });
 }
 

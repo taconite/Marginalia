@@ -4,7 +4,7 @@
 
 # Marginalia
 
-A desktop ebook and PDF reader connected to an existing Pi session in Neovim.
+A desktop ebook and PDF reader connected to a local or remote Pi session.
 
 > _Marginalia (n.) — notes, comments, and annotations made in the margins of a
 > book; from Latin marginalis, "of the margin."_
@@ -39,20 +39,44 @@ Reading:
 Pi integration:
 
 - Select text and choose **Ask Pi**
-- Explicitly select a live Pi session by working directory and PID
+- Open a Pi folder or select a live session by working directory and PID
 - Introduce the PDF path once, then send unselected questions verbatim
 - Include only the highlighted passage and its page with selected-text questions
 - Mirror Pi's assistant replies in the reading panel
-- Continue the same conversation in the existing Pi terminal in Neovim
+- Continue the same conversation in the Pi terminal
 - Keep provider credentials and agent configuration out of Marginalia
 
 ## Requirements
 
 - Linux or macOS
-- The socket-bridge build in `~/Tools/pi-nvim`, with a live Pi session
+- The socket-bridge build in `~/Tools/pi-nvim` on the Pi host
+- `pi`, `tmux`, and a `flock` supporting `flock -n 9` on the Pi host's `PATH`
+- The [locking pi-reader wrapper](scripts/pi-reader) installed as `pi-reader` on
+  each host used for automatic startup, including local hosts
 
-Start Pi with `:PiSession` in Neovim. Alternatively, start Pi manually with
-pi.nvim's bridge extension:
+Restart readers started with an older wrapper when upgrading. The wrapper
+holds an exclusive lock on `.pi-reader.lock` for the lifetime of Pi. Leave
+this file in place. The OS releases the lock even if Pi crashes. Launches
+that bypass the wrapper do not participate in locking.
+
+In **Ask Pi**, choose **Local** or **SSH** and enter a **Pi folder** on that
+host, such as `~/Reading/Paper`. Marginalia remembers each document's folder
+and suggests the last-used folder for new documents.
+
+Choose a **Starting model** from the host's `pi --list-models` (default
+`gpt-6.3-astra`) and a **Thinking** level (default `high`). Click **Open** or
+press Enter. Marginalia creates the folder if needed and reuses a live Pi
+session there, even if the saved model is unavailable. Starting a new session
+requires an available model. Marginalia starts `pi-reader` in detached `tmux`
+and checks for a live session for about 15 seconds.
+If two clients open the same folder, the wrapper lets one reader start and
+both clients can connect to it. Choosing **Stop waiting** or reaching the
+timeout leaves any launched reader running. Use Refresh to reconnect later.
+To join from the host, use `tmux ls` and
+`tmux attach -t <session-name>`.
+
+To start Pi manually, use `:PiSession` in Neovim or run Pi with pi.nvim's bridge
+extension:
 
 ```bash
 pi --extension /path/to/pi-nvim/extension.ts
@@ -88,10 +112,10 @@ Run frontend validation with `make lint/frontend`. Unit tests do not replace rea
 
 Configure an SSH host alias on the Mac; first confirm `ssh your-alias true` works
 without a password or host-key prompt. Marginalia uses system `ssh` in batch mode.
-Ubuntu needs OpenSSH with Unix-socket forwarding and a running Pi session with the existing pi.nvim bridge.
+Ubuntu needs OpenSSH with Unix-socket forwarding and the pi.nvim bridge.
 Pi messages travel through native SSH forwarding; no Python helper is installed or executed.
 In **Ask Pi**, choose **SSH**, enter the alias, then leave the field to connect.
-Select the remote session by working directory and PID. Local mode uses the original bridge.
+Open a folder on Ubuntu or select a remote session by working directory and PID.
 
 When introducing a PDF, Marginalia hashes the local file and checks the Ubuntu cache
 at `~/.cache/marginalia/pdfs/<sha256>.pdf`. It streams missing files over SSH using standard Ubuntu file commands and verifies

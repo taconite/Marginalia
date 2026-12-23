@@ -97,13 +97,6 @@ fn get_executable_dir() -> String {
 }
 
 #[tauri::command]
-async fn list_pi_sessions() -> Result<Vec<pi_bridge::PiSession>, String> {
-    tauri::async_runtime::spawn_blocking(pi_bridge::list_pi_sessions)
-        .await
-        .map_err(|error| format!("Failed to inspect Pi sessions: {error}"))?
-}
-
-#[tauri::command]
 async fn send_pi_prompt(socket_path: String, message: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || pi_bridge::send_pi_prompt(&socket_path, &message))
         .await
@@ -141,19 +134,19 @@ fn unsubscribe_pi_messages(subscription_id: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn pi_ssh(
+async fn pi_host(
     window: WebviewWindow,
     operation_id: String,
-    ssh_host: String,
+    ssh_host: Option<String>,
     request: serde_json::Value,
     on_event: Channel<serde_json::Value>,
 ) -> Result<serde_json::Value, String> {
-    let job = pi_bridge::ssh::reserve(&operation_id)?;
+    let job = pi_bridge::host::reserve(&operation_id)?;
     let listener = window.once("tauri://destroyed", move |_| {
-        pi_bridge::ssh::cancel(&operation_id);
+        pi_bridge::host::cancel(&operation_id);
     });
     let result = tauri::async_runtime::spawn_blocking(move || {
-        job.run(&ssh_host, request, |event| {
+        job.run(ssh_host.as_deref(), request, |event| {
             on_event.send(event).map_err(|e| e.to_string())
         })
     })
@@ -183,11 +176,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_executable_dir,
             dir_scanner::read_dir,
-            list_pi_sessions,
             send_pi_prompt,
             subscribe_pi_messages,
             unsubscribe_pi_messages,
-            pi_ssh,
+            pi_host,
         ])
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_persisted_scope::init())

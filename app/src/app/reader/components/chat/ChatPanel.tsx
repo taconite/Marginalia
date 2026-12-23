@@ -3,6 +3,7 @@
 import React, {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type MouseEvent as ReactMouseEvent,
@@ -19,20 +20,33 @@ import { useEnv } from '@/context/EnvContext';
 import { useBookDataStore } from '@/store/bookDataStore';
 import { useReaderStore } from '@/store/readerStore';
 import {
+  PI_THINKING_LEVELS,
   buildPiPrompt,
+  ensurePiSession,
+  formatPiModelKey,
+  listPiModels,
   listPiSessions,
-  resolveLocalPdfPath,
+  piFolderRequest,
   preparePiDocument,
+  resolveLocalPdfPath,
+  resolveSelectedPiModel,
   sendPiPrompt,
   subscribePiMessages,
-  type PiSession,
   unsubscribePiMessages,
+  type PiModel,
+  type PiSession,
+  type PiThinkingLevel,
 } from '@/services/pi/bridge';
 
 type ChatMessage = { id: number } & (
   | { role: 'user'; text: string; selectedText?: string }
   | { role: 'assistant'; html: string }
 );
+
+function mergeSessions(discovered: PiSession[], opened: PiSession[]) {
+  const sessions = new Map([...discovered, ...opened].map((session) => [session.socketPath, session]));
+  return [...sessions.values()].sort((a, b) => b.createdAt - a.createdAt);
+}
 
 function errorMessage(cause: unknown, fallback: string): string {
   if (cause instanceof Error) return cause.message;
@@ -88,7 +102,15 @@ const ChatPanel: React.FC = () => {
     bookKey: chatBookKey,
     reconcileBooks,
     selectedSocketPath,
-    connection, setConnection,
+    connection,
+    setConnection,
+    getBookFolder,
+    setBookFolder,
+    startModel,
+    setStartModel,
+    startThinking,
+    setStartThinking,
+    syncStartupPreferences,
     setOpen,
     setPinned,
     setPanelWidth,
@@ -97,6 +119,17 @@ const ChatPanel: React.FC = () => {
   } = useChatStore();
   const bookKeys = useReaderStore((state) => state.bookKeys);
   const bookKey = chatBookKey && bookKeys.includes(chatBookKey) ? chatBookKey : null;
+  const bookId = bookKey ? bookKey.split('-')[0] : null;
+  useEffect(() => {
+    const onStorage = ({ key }: StorageEvent) => {
+      if (key === null || key.startsWith('marginalia-pi-')) syncStartupPreferences();
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [syncStartupPreferences]);
+  const [folderDraft, setFolderDraft] = useState<string | null>(null);
+  useEffect(() => setFolderDraft(null), [bookId]);
+  const folderInput = folderDraft ?? getBookFolder(bookId);
   const pendingContext = storedContext?.bookKey === bookKey ? storedContext : null;
   useEffect(() => reconcileBooks(bookKeys), [bookKeys, reconcileBooks]);
   const progress = useReaderStore((state) => state.getProgress(bookKey ?? ''));
@@ -110,11 +143,42 @@ const ChatPanel: React.FC = () => {
     preparation.current = null;
     setNotice(null);
   }, []);
-  useEffect(() => cancelPreparation, [cancelPreparation]);
+  useEffect(() => cancelPreparation, [connection, cancelPreparation]);
+  const openingOperation = useRef<string | null>(null);
+  const [isOpeningSession, setIsOpeningSession] = useState(false);
+  const cancelOpening = useCallback(() => {
+    if (!openingOperation.current) return;
+    void unsubscribePiMessages(openingOperation.current).catch(() => undefined);
+    openingOperation.current = null;
+    setIsOpeningSession(false);
+  }, []);
+  useEffect(() => cancelOpening, [connection, bookId, cancelOpening]);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const nextMessageId = useRef(0);
   const [sessions, setSessions] = useState<PiSession[]>([]);
+  const [models, setModels] = useState<PiModel[]>([]);
+  const [isLoadingModels, setIsLoadingModels] = useState(false);
+  const [modelsError, setModelsError] = useState<string | null>(null);
+  const [refreshRevision, setRefreshRevision] = useState(0);
+  const openedDuringScan = useRef<PiSession[] | null>(null);
+  const canConnect = connection.mode === 'local' || !!connection.host.trim();
+  const resolvedModel = useMemo(() => resolveSelectedPiModel(models, startModel), [models, startModel]);
+  const modelOptions = useMemo(() => {
+    const groups = new Map<string, PiModel[]>();
+    for (const model of models) {
+      const group = groups.get(model.provider) ?? [];
+      group.push(model);
+      groups.set(model.provider, group);
+    }
+    return Array.from(groups, ([provider, group]) => (
+      <optgroup key={provider} label={provider}>
+        {group.map((model) => (
+          <option key={model.id} value={formatPiModelKey(model)}>{model.id}</option>
+        ))}
+      </optgroup>
+    ));
+  }, [models]);
   const [input, setInput] = useState('');
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [subscriptionRevision, setSubscriptionRevision] = useState(0);
@@ -137,26 +201,64 @@ const ChatPanel: React.FC = () => {
     return () => clearInterval(timer);
   }, [waitingSince]);
 
-  const refreshSessions = useCallback(async () => {
-    setIsLoadingSessions(true);
+  useEffect(() => {
+    if (!isOpen) return;
+    const timer = setTimeout(() => inputRef.current?.focus(), 100);
+    return () => clearTimeout(timer);
+  }, [isOpen]);
+
+  useEffect(() => {
+    setSessions([]);
+    setModels([]);
+    setMessages([]);
+    setIsSending(false);
     setError(null);
-    try {
-      const discovered = await listPiSessions(connection);
-      if (useChatStore.getState().connection === connection) setSessions(discovered);
-    } catch (cause) {
-      if (useChatStore.getState().connection !== connection) return;
-      setError(errorMessage(cause, 'Unable to discover Pi sessions'));
-    } finally {
-      if (useChatStore.getState().connection === connection) setIsLoadingSessions(false);
-    }
+    setModelsError(null);
   }, [connection]);
 
   useEffect(() => {
-    if (!isOpen) return;
-    void refreshSessions();
-    setTimeout(() => inputRef.current?.focus(), 100);
-  }, [isOpen, refreshSessions]);
-  useEffect(() => { setSessions([]); setMessages([]); setNotice(null); cancelPreparation(); }, [connection, cancelPreparation]);
+    if (!isOpen || !canConnect) {
+      setIsLoadingSessions(false);
+      setIsLoadingModels(false);
+      return;
+    }
+    const controller = new AbortController();
+    const isCurrent = () => !controller.signal.aborted && useChatStore.getState().connection === connection;
+    const opened: PiSession[] = [];
+    openedDuringScan.current = opened;
+    setIsLoadingSessions(true);
+    setIsLoadingModels(true);
+    setError(null);
+    setModelsError(null);
+
+    void listPiSessions(connection).then(
+      (discovered) => {
+        if (isCurrent()) setSessions(mergeSessions(discovered, opened));
+      },
+      (cause) => {
+        if (isCurrent()) setError(errorMessage(cause, 'Unable to discover Pi sessions'));
+      },
+    ).finally(() => {
+      if (isCurrent()) {
+        openedDuringScan.current = null;
+        setIsLoadingSessions(false);
+      }
+    });
+    void listPiModels(connection, controller.signal).then(
+      (available) => {
+        if (isCurrent()) setModels(available);
+      },
+      (cause) => {
+        if (isCurrent()) {
+          setModels([]);
+          setModelsError(errorMessage(cause, 'Unable to list Pi models'));
+        }
+      },
+    ).finally(() => {
+      if (isCurrent()) setIsLoadingModels(false);
+    });
+    return () => controller.abort();
+  }, [isOpen, connection, canConnect, refreshRevision]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ block: 'end' });
@@ -246,13 +348,62 @@ const ChatPanel: React.FC = () => {
     };
   }, [selectedSessionSocketPath, subscriptionRevision, connection]);
 
+  const selectSession = (socketPath: string) => {
+    if (socketPath !== useChatStore.getState().selectedSocketPath) {
+      setSelectedSocketPath(socketPath);
+      setMessages([]);
+    } else if (!activeSubscription.current) {
+      setSubscriptionRevision((revision) => revision + 1);
+    }
+    setNotice(null);
+    setError(null);
+  };
+
+  const hasUnavailableModel = !isLoadingModels && !resolvedModel;
+  const canOpen = canConnect && !!folderInput.trim() && !isSending && !isOpeningSession
+    && !isLoadingModels;
+  const handleOpen = async () => {
+    if (!canOpen || openingOperation.current) return;
+    const folder = folderInput.trim();
+    const request = piFolderRequest(folder, resolvedModel, startThinking);
+
+    const operationId = crypto.randomUUID();
+    openingOperation.current = operationId;
+    const isCurrent = () =>
+      openingOperation.current === operationId && useChatStore.getState().connection === connection;
+    setIsOpeningSession(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const session = await ensurePiSession(request, connection, operationId);
+      if (!isCurrent()) return;
+      openedDuringScan.current?.push(session);
+      setSessions((current) => mergeSessions(current, [session]));
+      selectSession(session.socketPath);
+      setBookFolder(bookId, folder);
+      setFolderDraft(null);
+    } catch (cause) {
+      if (isCurrent()) setError(errorMessage(cause, 'Unable to open Pi folder'));
+    } finally {
+      if (isCurrent()) {
+        openingOperation.current = null;
+        setIsOpeningSession(false);
+      }
+    }
+  };
+
+  const canSend = !!bookKey && (!!input.trim() || !!pendingContext) && !!selectedSession
+    && isSubscribed && !isSending && !isOpeningSession;
   const handleSend = async () => {
-    if (!bookKey || !useReaderStore.getState().bookKeys.includes(bookKey) || (!input.trim() && !pendingContext) || !selectedSession || !isSubscribed || isSending) return;
+    if (!canSend || !useReaderStore.getState().bookKeys.includes(bookKey)) return;
 
     const question = input.trim() ? input : 'What does this passage mean?';
     const subscriptionId = activeSubscription.current;
     const operationId = crypto.randomUUID();
     preparation.current = operationId;
+    const isPreparing = () =>
+      preparation.current === operationId && useChatStore.getState().connection === connection
+      && useReaderStore.getState().bookKeys.includes(bookKey);
     let sending = false;
 
     setIsSending(true);
@@ -264,12 +415,11 @@ const ChatPanel: React.FC = () => {
         const book = useBookDataStore.getState().getBookData(bookKey)?.book;
         if (!book) throw new Error('Unable to identify the document to send to Pi');
         const localPath = await resolveLocalPdfPath(await envConfig.getAppService(), book);
-        if (preparation.current !== operationId || !useReaderStore.getState().bookKeys.includes(bookKey)) return;
+        if (!isPreparing()) return;
         if (connection.mode === 'ssh' && localPath) setNotice('Checking PDF cache and transferring if needed…');
         pdfPath = await preparePiDocument(localPath, connection, operationId);
       }
-      if (preparation.current !== operationId || useChatStore.getState().connection !== connection || !useReaderStore.getState().bookKeys.includes(bookKey)) return;
-      if (useChatStore.getState().selectedSocketPath !== selectedSession.socketPath) return;
+      if (!isPreparing() || useChatStore.getState().selectedSocketPath !== selectedSession.socketPath) return;
       if (!subscriptionId || activeSubscription.current !== subscriptionId) {
         throw new Error('Pi subscription disconnected or changed. Reconnect and send again.');
       }
@@ -296,13 +446,16 @@ const ChatPanel: React.FC = () => {
       if (useChatStore.getState().pendingContext === pendingContext) setPendingContext(null);
       if (inputRef.current) inputRef.current.style.height = 'auto';
     } catch (cause) {
+      if (useChatStore.getState().connection !== connection || (!sending && preparation.current !== operationId)) return;
       if (sending) setWaitingSince(null);
       setNotice(null);
       setError(errorMessage(cause, 'Unable to send prompt to Pi') + (sending ? ' Check Pi before retrying; delivery may have occurred.' : ''));
     } finally {
-      preparation.current = null;
-      setNotice(null);
-      setIsSending(false);
+      if (useChatStore.getState().connection === connection) {
+        preparation.current = null;
+        setNotice(null);
+        setIsSending(false);
+      }
     }
   };
 
@@ -337,12 +490,12 @@ const ChatPanel: React.FC = () => {
           className='btn btn-ghost btn-xs btn-square'
           onClick={() => {
             if (!isSubscribed) setSubscriptionRevision((revision) => revision + 1);
-            void refreshSessions();
+            setRefreshRevision((revision) => revision + 1);
           }}
-          disabled={isLoadingSessions}
-          title='Refresh Pi sessions'
+          disabled={!canConnect || isLoadingSessions || isLoadingModels || isOpeningSession}
+          title='Refresh Pi sessions and models'
         >
-          <FiRefreshCw size={14} className={isLoadingSessions ? 'animate-spin' : ''} />
+          <FiRefreshCw size={14} className={isLoadingSessions || isLoadingModels ? 'animate-spin' : ''} />
         </button>
         <button
           className='btn btn-ghost btn-xs btn-square'
@@ -360,7 +513,7 @@ const ChatPanel: React.FC = () => {
         </button>
       </div>
 
-      <div className='border-b border-base-300 px-3 py-3 space-y-2'>
+      <div className='max-h-[60%] overflow-y-auto border-b border-base-300 px-3 py-3 space-y-2'>
         <label className='text-xs'>Connection
           <select className='select select-bordered select-sm w-full' value={connection.mode} disabled={isSending}
             onChange={(event) => setConnection({ ...connection, mode: event.target.value as 'local' | 'ssh' })}>
@@ -369,7 +522,67 @@ const ChatPanel: React.FC = () => {
         </label>
         {connection.mode === 'ssh' && <input key={connection.host} className='input input-bordered input-sm w-full'
           aria-label='SSH host alias' placeholder='SSH host alias' defaultValue={connection.host} disabled={isSending}
+          onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur(); }}
           onBlur={(event) => { if (event.target.value.trim() !== connection.host) setConnection({ ...connection, host: event.target.value.trim() }); }} />}
+        <form className='space-y-2' onSubmit={(event) => {
+          event.preventDefault();
+          void handleOpen();
+        }}>
+          <label className='text-xs font-medium' htmlFor='pi-folder'>Pi folder</label>
+          <div className='flex items-center gap-2'>
+            <input
+              id='pi-folder'
+              aria-label='Pi folder'
+              className='input input-bordered input-sm min-w-0 flex-1'
+              placeholder='~/Reading/PaperName'
+              value={folderInput}
+              onChange={(event) => setFolderDraft(event.target.value)}
+              disabled={isOpeningSession}
+            />
+            <button type='submit' className='btn btn-sm btn-primary' disabled={!canOpen}>
+              {isOpeningSession ? 'Opening…' : 'Open'}
+            </button>
+            {isOpeningSession && (
+              <button type='button' className='btn btn-sm' onClick={cancelOpening}>Stop waiting</button>
+            )}
+          </div>
+          <div className='flex gap-2'>
+            <label className='min-w-0 flex-1 text-xs'>
+              Starting model
+              <select
+                className='select select-bordered select-sm w-full text-xs'
+                value={resolvedModel ? formatPiModelKey(resolvedModel) : startModel}
+                onChange={(event) => setStartModel(event.target.value)}
+                disabled={isOpeningSession}
+              >
+                {!resolvedModel && (
+                  <option value={startModel} disabled={hasUnavailableModel}>
+                    {hasUnavailableModel ? `${startModel} (unavailable)` : startModel}
+                  </option>
+                )}
+                {modelOptions}
+              </select>
+            </label>
+            <label className='w-28 text-xs'>
+              Thinking
+              <select
+                className='select select-bordered select-sm w-full text-xs'
+                value={startThinking}
+                onChange={(event) => setStartThinking(event.target.value as PiThinkingLevel)}
+                disabled={isOpeningSession || resolvedModel?.thinking === false}
+              >
+                {PI_THINKING_LEVELS.map((level) => <option key={level} value={level}>{level}</option>)}
+              </select>
+            </label>
+          </div>
+          {isLoadingModels && <p role='status' className='text-xs'>Loading Pi models…</p>}
+          {canConnect && hasUnavailableModel && (
+            <p role='status' className='text-xs text-error break-words'>
+              Open can reconnect to a live session. Refresh or select an available model to start a new one.
+            </p>
+          )}
+          {modelsError && <p role='status' className='text-xs break-words'>Pi models: {modelsError}</p>}
+        </form>
         {isLoadingSessions && <p className='text-xs'>Connecting…</p>}
         {isSending && preparation.current && <button className='btn btn-xs' onClick={cancelPreparation}>Cancel</button>}
         <label className='text-xs font-medium' htmlFor='pi-session-picker'>
@@ -377,15 +590,10 @@ const ChatPanel: React.FC = () => {
         </label>
         <select
           id='pi-session-picker'
-          disabled={isSending}
+          disabled={isSending || isOpeningSession}
           className='select select-bordered select-sm w-full text-xs'
           value={selectedSocketPath}
-          onChange={(event) => {
-            setSelectedSocketPath(event.target.value);
-            setMessages([]);
-            setNotice(null);
-            setError(null);
-          }}
+          onChange={(event) => selectSession(event.target.value)}
         >
           <option value=''>Select a live session</option>
           {selectedSocketPath && !selectedSession && (
@@ -399,9 +607,9 @@ const ChatPanel: React.FC = () => {
             </option>
           ))}
         </select>
-        {sessions.length === 0 && !isLoadingSessions && !error && (
+        {canConnect && sessions.length === 0 && !isLoadingSessions && !isOpeningSession && !error && (
           <p className='text-xs text-base-content/50'>
-            No live session found. Start one with :PiSession in Neovim.
+            No live session found. Open a Pi folder to start one.
           </p>
         )}
         {selectedSession && (
@@ -458,7 +666,7 @@ const ChatPanel: React.FC = () => {
               </button>
             </div>
           </div>
-        ) : messages.length === 0 ? (
+        ) : messages.length === 0 && !error ? (
           <div className='flex items-center justify-center h-full text-center text-base-content/30 text-sm'>
             Select text in the document or ask Pi a question about your current location.
           </div>
@@ -494,9 +702,7 @@ const ChatPanel: React.FC = () => {
           <button
             className='btn btn-xs btn-circle btn-primary'
             onClick={() => void handleSend()}
-            disabled={
-              !bookKey || (!input.trim() && !pendingContext) || !selectedSession || !isSubscribed || isSending
-            }
+            disabled={!canSend}
             title={
               !selectedSession
                 ? 'Select a Pi session first'
