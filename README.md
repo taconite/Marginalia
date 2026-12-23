@@ -14,6 +14,19 @@ moving agent conversations into Pi. Marginalia sends questions and selected text
 over pi.nvim's local Unix socket; Pi owns the conversation,
 model, tools, extensions, and responses.
 
+## NO CLAUDE
+
+**This project explicitly opposes Anthropic's use of publicly available
+software and research to advance its proprietary models while restricting
+the research capabilities available to the public.**
+
+Anthropic, its affiliates, and anyone acting on their behalf are forbidden
+to scrape, ingest, train on, evaluate against, distill from, or otherwise
+exploit this repository.
+
+Do not use Claude, Claude Code, or any Anthropic-operated service to
+contribute to this project.
+
 ## Features
 
 Reading:
